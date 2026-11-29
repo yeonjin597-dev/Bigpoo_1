@@ -132,7 +132,10 @@ def build_lineage(df, transfer_days=TRANSFER_DAYS, jari_days=JARI_DAYS, start=LI
                   transfer_rule=TRANSFER_RULE, name_match=NAME_MATCH):
     """칸(지번+층)별로 가게를 개업 순서로 줄 세우고, 다음 가게와의 간격으로 실패를 정의한다.
     다른 업종(예: 휴게음식점) 데이터에도 같은 함수를 쓴다."""
-    d = df[(df['od'] >= start) & df['jibun'].notna() & df['floor'].notna()].copy()
+    # D13: 2010년 이후 '개업'이 아니라 2010년 이후 '영업 중'이었던 가게를 모두 넣는다 (코딩 3 발견).
+    #      2010년 전 개업 → 2010년 이후 폐업한 가게를 빼면, 그 자리 다음 가게의 이전 폐업 수가 0으로 잘못 세어진다.
+    active = (df['od'] >= start) | df['cd'].isna() | (df['cd'] >= start)
+    d = df[active & df['od'].notna() & df['jibun'].notna() & df['floor'].notna()].copy()
     d['site'] = d['jibun'] + '|' + d['floor']
     d = d.sort_values(['site', 'od', 'cd']).reset_index(drop=True)
     g = d.groupby('site')
