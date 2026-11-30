@@ -59,7 +59,8 @@ def main():
 
 
     m = x['RQ1·2 연속형 (1회당)']
-    forest(m, m['모형'], '통제 변수를 늘려도 위험비는 1보다 큼 (M0~M4)', 'fig_위험비_M0toM4.png')
+    forest(m, m['모형'], '통제 변수를 늘려도 위험비는 1보다 큼 (M0~M3), 직전 가게 있는 가게만은 약함',
+           'fig_위험비_M0toM4.png')
 
 
     s = x['민감도 (M2, 1회당 HR)']
@@ -118,7 +119,11 @@ def main():
     forest(a, [f'{k} (n={n:,})' for k, n in zip(a['지역'], a['가게 수'])],
            f'지역유형별 위험비 차이는 뚜렷하지 않음 (기울기 동일 검정 p = {p:.2f})', 'fig_지역유형_HR.png')
 
-    print('점검: M0~M4', len(m), '행 | 모두 HR > 1:', bool((m['HR'] > 1).all()))
+    print('점검: M0~M4', len(m), '행 | 모두 HR > 1:', bool((m['HR'] > 1).all()),
+          '| CI 하한 > 1:', bool((m['CI_low'] > 1).all()))
+    m2 = m[m['모형'] == 'M2'].iloc[0]
+    print(f'점검: M2 = {m2["HR"]:.2f} ({m2["CI_low"]:.2f}–{m2["CI_high"]:.2f}), '
+          f'n = {m2["n"]:,}, events = {m2["events"]:,}')
     print('점검: 5년 예측 생존 (0/1/2번):', ' / '.join(f'{v:.3f}' for v in e['5']))
     print(f'점검: RQ8 Wald p = {p:.2f}')
 
