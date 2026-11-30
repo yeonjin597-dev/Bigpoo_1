@@ -27,10 +27,9 @@ import lineage as L
 BASE = Path(__file__).resolve().parent
 KAN = 'out/1126_칸테이블_가게단위_일반음식점.parquet'
 TABLE = 'out/analysis_table_v2.parquet'
-RESULT = 'out/1127_본분석_v1.xlsx'     # '효과 크기' 시트에서 0번 기준 생존율 S0(1·3·5년)을 읽음
-HR = 1.17            # 이전 폐업 1회당 위험비 (본분석 M2, 양도 규칙 D9 기준, 95% CI 1.12~1.21)
-HR_PLACEBO = 1.14    # 동네 몫을 뺀 1회당 위험비 (위약 검증 C, 1.1437 [1.1083, 1.1802])
-                     #   출처: out/1128_위약검증_코딩3_v2.xlsx '보고 표' 'C 동네 평균 통제' (D9, --n 100)
+RESULT = 'out/1127_본분석_v1.xlsx'     # 'RQ1·2 연속형 (1회당)' M2 → HR, '효과 크기' 0번 행 → S0(1·3·5년)
+PLACEBO = 'out/1128_위약검증_코딩3_v3.xlsx'   # '보고 표' 'C 동네 평균 통제' → HR_PLACEBO (동네 몫을 뺀 1회당 HR)
+PLACEBO_OLD = 'out/1128_위약검증_코딩3_v2.xlsx'   # v3가 없을 때만 (경고 출력)
 TRANSFER_TEXT = f'폐업 후 {L.TRANSFER_DAYS}일 안에 같은 상호 재입점'   # 양도 규칙 (lineage D9)
 WINDOW_DAYS = L.WINDOW_DAYS   # 최근 3년 = 1,095일
 SHORT_DAYS = 30               # 생존 30일 미만 폐업 = 초단기·임시 영업 의심
@@ -84,8 +83,30 @@ def load():
     eff.columns = [eff.columns[0]] + [int(float(c)) for c in eff.columns[1:]]
     row0 = eff[eff.iloc[:, 0].astype(float) == 0].iloc[0]
     s0 = {t: float(row0[t]) for t in (1, 3, 5)}
+    hr, hr_ci = read_hr(xl)
+    hr_placebo = read_hr_placebo()
     dongs = set(kan['지번키'].str.rsplit(' ', n=1).str[0].unique())    # '서울특별시 마포구 서교동'
-    return dict(kan=kan, site=site, grid=grid, s0=s0, censor=censor, dongs=dongs)
+    return dict(kan=kan, site=site, grid=grid, s0=s0, censor=censor, dongs=dongs,
+                hr=hr, hr_ci=hr_ci, hr_placebo=hr_placebo)
+
+
+def read_hr(xl):
+    """본분석 'RQ1·2 연속형 (1회당)' 시트의 M2 prior_closures → (HR, (CI_low, CI_high))."""
+    sheet = next(s for s in xl.sheet_names if s.startswith('RQ1·2'))
+    t = pd.read_excel(xl, sheet)
+    r = t[(t['모형'].astype(str).str.strip() == 'M2') & (t['변수'] == 'prior_closures')].iloc[0]
+    return float(r['HR']), (float(r['CI_low']), float(r['CI_high']))
+
+
+def read_hr_placebo():
+    """위약 검증 '보고 표'의 C 동네 평균 통제 HR (v3, 없으면 v2 + 경고). 'C-참고'(미래 정보 포함) 행은 안 씀."""
+    path = BASE / PLACEBO
+    if not path.exists():
+        path = BASE / PLACEBO_OLD
+        print(f' ⚠ {PLACEBO} 없음 → {PLACEBO_OLD}의 C 값 사용 (미래 정보가 섞인 옛 C 방식)', flush=True)
+    t = pd.read_excel(path, '보고 표')
+    r = t[t['검증'].astype(str).str.startswith('C 동네 평균 통제')].iloc[0]
+    return float(r['HR'])
 
 
 # ───────────────────────── 주소 해석 ─────────────────────────
@@ -154,8 +175,8 @@ def floor_text(fl):
     return f'지하 {fl[1:]}층' if fl.startswith('B') else f'{fl}층'
 
 
-def surv(s0_t, k):
-    return s0_t ** (HR ** k)
+def surv(s0_t, k, hr):
+    return s0_t ** (hr ** k)
 
 
 # ───────────────────────── 한 칸 보여주기 ─────────────────────────
@@ -166,7 +187,7 @@ def show_kan(D, kan_id, anon):
     jibun, fl = kan_id.split('|')
     print()
     print('━' * 78)
-    print(f' 칸: {mask_jibun(jibun, anon)} · {floor_text(fl)}   (가게 {len(rows)}곳, 2010년 이후 인허가)')
+    print(f' 칸: {mask_jibun(jibun, anon)} · {floor_text(fl)}   (가게 {len(rows)}곳, 2010년 이후 영업한 가게)')
     print('━' * 78)
 
     # 1) 계보 표
@@ -204,7 +225,7 @@ def show_kan(D, kan_id, anon):
     print()
     print(' [요약]')
     L1 = 44
-    print(f"  {pad('이 칸의 진짜 폐업 수 (2010년 이후)', L1)}: {int(st['진짜폐업'])}회")
+    print(f"  {pad('이 칸의 진짜 폐업 수 (2010년 이후 영업)', L1)}: {int(st['진짜폐업'])}회")
     print(f"  {pad('지금 새로 들어간다면 최근 3년 진짜 폐업 수', L1)}: {k}회"
           + (f' (30일 미만 제외 {k2}회)' if k2 != k else '')
           + f"  ({(c - pd.Timedelta(days=WINDOW_DAYS - 1)).date()} ~ {c.date()}, 데이터 기준일까지)")
@@ -217,19 +238,22 @@ def show_kan(D, kan_id, anon):
         print(f"  ⚠ 초단기 폐업 {int(st['초단기폐업'])}회 포함 — 임시·행사 영업일 수 있음")
 
     # 3) 예측
-    s0 = D['s0']
+    s0, hr = D['s0'], D['hr']
     print()
-    print(f' [예측]  S(t) = S0(t) ^ (HR^k),  HR = {HR:.2f},  k = 최근 3년 진짜 폐업 수')
+    print(f' [예측]  S(t) = S0(t) ^ (HR^k),  HR = {hr:.2f} ({D["hr_ci"][0]:.2f}~{D["hr_ci"][1]:.2f}),'
+          '  k = 최근 3년 진짜 폐업 수')
     W2 = 32
     print('  ' + pad('', W2) + '   '.join(f'{t}년 생존' for t in (1, 3, 5)))
     print('  ' + pad('0번 자리', W2) + '   '.join(f'{s0[t] * 100:>7.1f}%' for t in (1, 3, 5)))
     for lab, kk in [(f'이 자리 · 전체 k={k}', k), (f'이 자리 · 30일 미만 제외 k={k2}', k2)]:
-        print('  ' + pad(lab, W2) + '   '.join(f'{surv(s0[t], kk) * 100:>7.1f}%' for t in (1, 3, 5)))
+        print('  ' + pad(lab, W2) + '   '.join(f'{surv(s0[t], kk, hr) * 100:>7.1f}%' for t in (1, 3, 5)))
+    print('  1회당 평균 위험비를 쓴 단순 예측. 직전 가게가 있는 칸끼리 비교하면 1회는 차이가 작고 '
+          '2회 이상에서 커짐 (본분석 M4)')
     print('  예측은 업종·면적·동네가 평균인 가게 기준 (M2), 이 칸의 실제 조건은 반영 안 됨')
-    print(f'  → 이전 폐업 {k}번인 자리에서 3년 생존 예측 약 {surv(s0[3], k) * 100:.1f}% '
+    print(f'  → 이전 폐업 {k}번인 자리에서 3년 생존 예측 약 {surv(s0[3], k, hr) * 100:.1f}% '
           f'(0번인 자리는 {s0[3] * 100:.1f}%)')
     if k2 != k:
-        print(f'  → 30일 미만 가게를 빼면 {k2}번 → 약 {surv(s0[3], k2) * 100:.1f}%')
+        print(f'  → 30일 미만 가게를 빼면 {k2}번 → 약 {surv(s0[3], k2, hr) * 100:.1f}%')
     if k >= 4:
         print('  ※ 4번 이상은 분석 표본에서 드문 구간이라 외삽입니다. 수치는 참고만.')
     if st['동시영업최대'] > 1:
@@ -253,7 +277,7 @@ def lookup(D, text, anon):
             print(f'\n ⚠ 데이터 없음: "{dong}" 동 이름을 데이터에서 찾지 못했어요. 법정동 이름인지 확인해 주세요.')
         return
     if not floors:
-        print(f'\n ⚠ 데이터 없음: {where} 에는 2010년 이후 일반음식점 인허가가 없어요.')
+        print(f'\n ⚠ 데이터 없음: {where} 에는 2010년 이후 영업한 일반음식점이 없어요.')
         return
     if floor is None:
         print(f"\n 층이 없어서 이 지번의 모든 층을 보여줘요: {', '.join(floor_text(f) for f in floors)}")
@@ -282,9 +306,9 @@ def demo_picks(D):
     return picks
 
 
-def footer():
+def footer(D):
     print()
-    print(f' 통제 후 남는 연관이며 원인이 아님. 동네 몫을 빼면 1회당 HR 약 {HR_PLACEBO:.2f} (위약 검증)')
+    print(f' 통제 후 남는 연관이며 원인이 아님. 동네 몫을 빼면 1회당 HR 약 {D["hr_placebo"]:.2f} (위약 검증)')
 
 
 def main():
@@ -307,14 +331,14 @@ def main():
         for i, kid in enumerate(demo_picks(D), 1):
             print(f"\n\n ▶ 시연 {i}: 최근 3년 진짜 폐업 {int(D['site'].loc[kid, '최근3년'])}회인 칸")
             show_kan(D, kid, anon)
-        footer()
+        footer(D)
         return
     if addrs:
         for a in addrs:
             if not anon:                      # 익명 모드에서는 입력 주소를 다시 찍지 않음
                 print(f'\n 입력: {a}')
             lookup(D, a, anon)
-        footer()
+        footer(D)
         return
     while True:
         try:
@@ -324,7 +348,7 @@ def main():
         if not a:
             break
         lookup(D, a, anon)
-        footer()
+        footer(D)
 
 
 if __name__ == '__main__':
