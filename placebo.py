@@ -6,7 +6,8 @@
   동네 고정효과(strata)는 쓰지 않는다 (같은 칸 앞뒤 가게 비교가 섞이는 기계적 편향, analysis_main D5 참고).
   [A] 격자 셔플: 격자ID 안에서 prior_closures를 무작위로 섞어 N_SHUFFLE번 재추정 → 실제 HR의 순위 p
   [B] 다른 층 위약: 노출 = other_floor_closures, 그리고 prior_closures와 함께
-  [C] 동네 평균 통제: 같은 격자 다른 가게들의 prior_closures 평균(자기 제외) grid_mean_pc 추가
+  [C] 동네 평균 통제: 같은 격자에서 내 개업일 이전에 개업한 가게들의 prior_closures 평균 grid_mean_pc 추가
+      (미래 정보 없음, P1. 없으면 결측 → 빠짐). 기존 방식(격자 전체 평균, 자기 제외)은 'C-참고 (미래 정보 포함)'로만 보고
   [D] 다른 업종: 일반음식점 KAN과 휴게음식점 칸 테이블에 같은 단순 모형
 셔플은 회당 약 3분 → --workers개 하위 프로세스(BLAS 스레드 1개씩)가 out/shuffle_log_w{k}.csv에 매회 append,
   끝나면(또는 중단·재실행 때) out/shuffle_log.csv로 합친다. 이미 끝난 회차는 건너뛴다.
@@ -178,6 +179,21 @@ def run_shuffle(n, seed, table_name, workers, a):
     return log[log['i'].astype(int) < n].sort_values('i').reset_index(drop=True)
 
 
+# ───────────── [C] 동네 평균 (미래 정보 없이) ─────────────
+def grid_mean_before(d):
+    """같은 격자에서 내 개업일보다 '먼저' 개업한 가게들의 prior_closures 평균. 같은 날 개업은 빼고, 없으면 NaN.
+    격자ID 결측 행도 NaN."""
+    od = pd.to_datetime(d['open_date'])
+    ok = d[GRID].notna() & od.notna()
+    x = pd.DataFrame({'g': d.loc[ok, GRID], 'od': od[ok], 'v': d.loc[ok, EXPO].astype(float)})
+    day = x.groupby(['g', 'od'])['v'].agg(['sum', 'count']).sort_index()     # 격자·개업일별 합계
+    cum = day.groupby(level='g').cumsum() - day                              # 그날 이전까지 누적 (같은 날 제외)
+    m = (cum['sum'] / cum['count'].where(cum['count'] > 0)).rename('m')
+    out = pd.Series(np.nan, index=d.index)
+    out[ok] = x.join(m, on=['g', 'od'])['m'].to_numpy()
+    return out
+
+
 # ───────────── [D] 다른 업종 ─────────────
 def kan_model(kan, label):
     k = kan[(kan['코호트여부'].astype(bool)) & (kan['칸_동시영업최대'] == 1)].copy()
@@ -331,18 +347,28 @@ def main():
                    '판정': '버팀' if r['CI_low'] > 1 else '뒤집힘', '판정 기준': 'prior_closures CI 하한 > 1'})
     print('[B]', res['B 다른 층 위약'][['변수', 'HR', 'CI_low', 'CI_high', '모형']].round(4).values.tolist(), flush=True)
 
-    # [C] 같은 격자 다른 가게들의 prior_closures 평균 (자기 제외)
-    g = d.groupby(GRID)[EXPO]
-    s, c = g.transform('sum'), g.transform('count')
-    d['grid_mean_pc'] = np.where(c > 1, (s - d[EXPO]) / (c - 1), np.nan)
+    # [C] 같은 격자에서 '내 개업일 이전에 개업한' 가게들의 prior_closures 평균 (미래 정보 없음, P1)
+    d['grid_mean_pc'] = grid_mean_before(d)
     c1, _, _ = cox(d, [EXPO, 'grid_mean_pc'], M2)
     c0, _, _ = cox(d.dropna(subset=['grid_mean_pc']), [EXPO], M2)   # 같은 표본, 평균 없이 (비교용)
-    res['C 동네 평균 통제'] = pd.concat([c1.assign(모형='+ grid_mean_pc'), c0.assign(모형='같은 표본, grid_mean_pc 없이')])
+    #     C-참고: 기존 방식 = 같은 격자 2013~2022 가게 전체 평균(자기 제외) → 내 개업 뒤 가게까지 포함 (미래 정보)
+    g = d.groupby(GRID)[EXPO]
+    s, c = g.transform('sum'), g.transform('count')
+    d['grid_mean_pc_all'] = np.where(c > 1, (s - d[EXPO]) / (c - 1), np.nan)
+    c2, _, _ = cox(d, [EXPO, 'grid_mean_pc_all'], M2)
+    res['C 동네 평균 통제'] = pd.concat([c1.assign(모형='+ grid_mean_pc (개업 전 가게만)'),
+                                    c0.assign(모형='같은 표본, grid_mean_pc 없이'),
+                                    c2.assign(모형='C-참고: + grid_mean_pc_all (미래 정보 포함)')])
     r = c1.iloc[0]
-    report.append({'검증': 'C 동네 평균 통제 (+grid_mean_pc)', '변수': EXPO,
+    report.append({'검증': 'C 동네 평균 통제 (+grid_mean_pc, 개업 전 가게만)', '변수': EXPO,
                    **r[['HR', 'CI_low', 'CI_high', 'p', 'n', 'events']].to_dict(),
                    '판정': '버팀' if r['CI_low'] > 1 else '뒤집힘', '판정 기준': 'prior_closures CI 하한 > 1'})
-    print('[C]', res['C 동네 평균 통제'][['변수', 'HR', 'CI_low', 'CI_high', '모형']].round(4).values.tolist(), flush=True)
+    r = c2.iloc[0]
+    report.append({'검증': 'C-참고 (미래 정보 포함)', '변수': EXPO,
+                   **r[['HR', 'CI_low', 'CI_high', 'p', 'n', 'events']].to_dict(),
+                   '판정': '참고', '판정 기준': '판정에 안 씀 (같은 격자 전체 평균, 내 개업 뒤 가게 포함 → P1 위반)'})
+    print('[C]', res['C 동네 평균 통제'][['변수', 'HR', 'CI_low', 'CI_high', 'n', '모형']].round(4).values.tolist(),
+          flush=True)
 
     # [D]
     dres, dnotes = part_d(kan_path, huge_path)
@@ -369,7 +395,8 @@ def main():
         '업태 더미 + 개업연도 더미 + log 면적 + 칸 경과 연수 + 100m 육각형 3년 폐업률 + 밀도 + 밀도²',
         f'{GRID} 안에서 prior_closures 셔플 (결측 격자는 그대로), seed=[{SEED}, 회차], N={len(hrs)}',
         '노출을 다른 층 폐업 수로 바꿈 / 둘 다 넣음',
-        '같은 격자 다른 가게들의 prior_closures 평균(자기 제외). 격자에 가게 1곳이면 결측 → 표본에서 빠짐',
+        '같은 격자에서 내 개업일 이전에 개업한 가게들(같은 날 개업 제외)의 prior_closures 평균. 없으면 결측 → 표본에서 빠짐. '
+        'C-참고 = 기존 방식(같은 격자 2013~2022 전체 평균, 자기 제외; 내 개업 뒤 가게 포함 = 미래 정보, 판정에 안 씀)',
         '코호트여부 & 칸_동시영업최대==1, 노출 이전폐업수, 통제 = 개업연도 + 업태(1000건 미만 기타), 군집 칸ID',
         f'python placebo.py --n {a.n}' + (f' --tag {a.tag}' if a.tag else '') + f'  (셔플은 {SHUFFLE_LOG}에서 이어서 함)']})
     out = p_(OUT_XLSX)
